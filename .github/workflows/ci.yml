@@ -1,0 +1,42 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: Layout filters, launcher and D3D11 compilation
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Compile and run the layout and process filters
+        run: |
+          g++ -std=c++17 -Wall -Wextra -Werror -Isrc tests/layout.cpp -o "$RUNNER_TEMP/layout"
+          "$RUNNER_TEMP/layout"
+
+      - name: Test the per-game launcher
+        run: python3 -B tests/launcher.py
+
+      - name: Install the Windows cross-compiler
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64-posix
+
+      - name: Cross-compile the synthetic Direct3D 11 test
+        run: |
+          x86_64-w64-mingw32-gcc-posix -std=c11 -Wall -Wextra -Werror -O2 -static -s \
+            tests/triangle.c -o "$RUNNER_TEMP/triangle.exe" -ld3d11 -ld3dcompiler_47
