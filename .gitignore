@@ -1,0 +1,14 @@
+/build/
+__pycache__/
+*.pyc
+.DS_Store
+*.log
+*.exe
+*.dylib
+*.air
+*.metallib
+.stagein-*/
+runtime/
+runtime.json
+*.dll
+*.so
