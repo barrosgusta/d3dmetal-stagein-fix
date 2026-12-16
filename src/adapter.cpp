@@ -1,6 +1,10 @@
 #include "layout.hpp"
 #include "stages.hpp"
+#include <cerrno>
 #include <cstdio>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #include <cstdlib>
 #include <crt_externs.h>
 #include <dispatch/dispatch.h>
@@ -18,6 +22,40 @@ extern "C" unsigned long long IRMetalLibGetBytecodeSize(const void *);
 
 namespace {
 bool selected = false;
+
+// Only the launcher creates the log. Leave the normal stderr diagnostics intact.
+// The game opens the file itself because EA can redirect stderr.
+int logFd = -1;
+
+void openLog() {
+    const char *path = getenv("STAGEIN_B4_LOG");
+    const char *home = getenv("HOME");
+    if (!path || !home || !*home) return;
+    const char prefix[] = "/Library/Logs/D3DMetal-StageIn/";
+    const auto len = strlen(home);
+    if (strncmp(path, home, len) || strncmp(path + len, prefix, sizeof(prefix) - 1)) return;
+    const char *file = path + len + sizeof(prefix) - 1;
+    if (strchr(file, '/') || strlen(file) < 5 || strcmp(file + strlen(file) - 4, ".log")) return;
+    int fd = open(path, O_WRONLY | O_APPEND | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) return;
+    struct stat st{};
+    if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_uid != geteuid() ||
+        (st.st_mode & 077) || st.st_nlink != 1) {
+        close(fd);
+        return;
+    }
+    logFd = fd;
+}
+
+void report(const char *message) {
+    const int saved = errno;
+    fprintf(stderr, "[stagein] %s\n", message);
+    if (logFd >= 0) {
+        struct stat st{};
+        if (!fstat(logFd, &st) && st.st_size < 65536) dprintf(logFd, "[stagein] %s\n", message);
+    }
+    errno = saved;
+}
 
 // The launcher checks SHA-256 on disk. Also check the actual loaded image.
 bool knownConverter() {
@@ -48,7 +86,8 @@ __attribute__((constructor)) void selectImage() {
     if (*_NSGetArgc() < 2 ||
         !stagein::targetMatches(getenv("STAGEIN_B4_TARGET"), (*_NSGetArgv())[1])) return;
     selected = knownConverter();
-    fprintf(stderr, "[stagein] %s\n", selected ? "beta 4 adapter active" : "unsupported converter, inactive");
+    openLog();
+    report(selected ? "beta 4 adapter active" : "unsupported converter, inactive");
 }
 
 template<size_t N>
@@ -67,7 +106,9 @@ bool supply(void *out, const unsigned char (&bytes)[N], const char *name) {
         dispatch_release(data);
         return false;
     }
-    fprintf(stderr, "[stagein] supplied %s (%zu bytes)\n", name, N);
+    char message[96];
+    snprintf(message, sizeof(message), "supplied %s (%zu bytes)", name, N);
+    report(message);
     return true;
 }
 

@@ -9,6 +9,8 @@ import re
 import shlex
 import subprocess
 import sys
+import tempfile
+import time
 
 HERE = Path(__file__).resolve().parent
 WINE = Path("lib/wine/x86_64-unix")
@@ -39,38 +41,67 @@ def check_vendor(cx):
             raise ValueError(f"Unsupported build of {file}. Revalidate the ABI before updating pins.")
 
 
-def check_runtime():
-    manifest = HERE / "runtime.json"
-    if not manifest.is_file():
-        raise ValueError("Run the installed stagein.py from the output directory after building.")
+def private_files(root, *, allow_missing_vendor=False):
+    """Check the same private files for launch and removal, even after an app update."""
+    manifest = root / "runtime.json"
+    if manifest.is_symlink() or not manifest.is_file():
+        raise ValueError("Missing runtime manifest. Use the private installation directory.")
     data = json.loads(manifest.read_text())
+    if (not isinstance(data, dict) or not isinstance(data.get("crossover"), str)
+            or not isinstance(data.get("links"), dict) or not isinstance(data.get("sha256"), dict)
+            or set(data["sha256"]) != {str(p) for p in LOCAL}):
+        raise ValueError("Unrecognized runtime manifest.")
     cx = Path(data["crossover"])
-    check_vendor(cx)
+    fixed = {"lib64", "share", "bin/wineserver", "lib/wine/x86_64-windows",
+             "lib/wine/i386-windows", str(WINE / "wine-preloader"), "ntdll.so"}
+    if not cx.is_absolute() or not fixed.issubset(data["links"]):
+        raise ValueError("Incomplete runtime manifest.")
+    expected = set(LOCAL) | {Path("runtime.json")}
+    for link in data["links"]:
+        other = Path(link)
+        if link not in fixed and (other.parent != WINE or other.suffix != ".so"
+                                  or other.name == "ntdll.so" or str(other) != link):
+            raise ValueError("Unexpected runtime link in manifest.")
+        expected.add(Path("runtime") / link)
+    for directory in {parent for item in expected for parent in item.parents}:
+        path = root / directory
+        if path.is_symlink() or not path.is_dir():
+            raise ValueError(f"Changed runtime directory {directory}.")
     for file in LOCAL:
-        item = HERE / file
-        if item.is_symlink() or sha(item) != data["sha256"][str(file)]:
+        item = root / file
+        if item.is_symlink() or not item.is_file() or sha(item) != data["sha256"][str(file)]:
             raise ValueError(f"Changed local file {file}. Rebuild into a fresh directory.")
     for link, dest in data["links"].items():
-        p = HERE / "runtime" / link
-        if not p.is_symlink() or not p.exists() or os.readlink(p) != dest:
+        p = root / "runtime" / link
+        if not p.is_symlink() or os.readlink(p) != dest or (not allow_missing_vendor and not p.exists()):
             raise ValueError(f"Changed runtime link {link}")
+    return cx, expected
+
+
+def check_runtime():
+    cx, _ = private_files(HERE)
+    check_vendor(cx)
     return cx
 
 
-def validate(bottle, target):
+def validate_bottle(bottle):
     if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9 _.()+-]*", bottle):
         raise ValueError("Supply a bottle name, without paths or wildcards.")
+
+
+def validate(bottle, target):
+    validate_bottle(bottle)
     if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9 _.()+-]*\.exe", target, re.I):
         raise ValueError("Supply one exact .exe basename, without paths or wildcards.")
 
 
-def steam_option(bottle, target, hpr):
+def steam_option(bottle, target, hpr, log=True):
     script = "Z:" + str(HERE / "stagein.py").replace("/", "\\")
     if any(c in script for c in '"%\r\n'):
         raise ValueError("Unsupported character in Steam launcher path.")
     return (r'"C:\windows\system32\cxnative.exe" "Z:\usr\bin\python3" '
             f'"{script}" run "--bottle={bottle}" "--target={target}" '
-            + ("--ea-hpr " if hpr else "") + "-- %command%")
+            + ("--ea-hpr " if hpr else "") + ("" if log else "--no-log ") + "-- %command%")
 
 
 def bottle_directory(bottle):
@@ -94,7 +125,18 @@ def ea_hpr(bottle):
     return [str(PureWindowsPath("C:/", launcher)), "steam2ea://launchgame/1328660?platform=steam&theme=NFSHP"]
 
 
-def run(cx, bottle, target, program, hpr=False):
+def create_log(target):
+    """Create a private per-launch file. Never record arguments or Wine/EA output."""
+    directory = Path.home() / "Library/Logs/D3DMetal-StageIn"
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    prefix = time.strftime("%Y%m%d-%H%M%S-")
+    fd, name = tempfile.mkstemp(dir=directory, prefix=prefix, suffix=".log")
+    with os.fdopen(fd, "w") as stream:
+        stream.write(f"[stagein] requested {target}\n")
+    return name
+
+
+def run(cx, bottle, target, program, hpr=False, log=True):
     if not program or not program[0].lower().endswith(".exe") or program[0].startswith("-"):
         raise ValueError("Supply a Windows executable after --.")
     if not (bottle_directory(bottle) / "cxbottle.conf").is_file():
@@ -105,7 +147,7 @@ def run(cx, bottle, target, program, hpr=False):
                 "CX_WINELOADER", "WINESERVER", "WINEPREFIX", "WINEARCH",
                 "CX_ALT_LOADER_SOCKET", "WINELOADERNOEXEC", "DYLD_LIBRARY_PATH",
                 "DYLD_INSERT_LIBRARIES", "CX_GRAPHICS_BACKEND", "CX_ACTIVE_GRAPHICS_BACKEND",
-                "NFS_HPR_B4_VERTEX_FIX", "STAGEIN_B4_TARGET"):
+                "NFS_HPR_B4_VERTEX_FIX", "STAGEIN_B4_TARGET", "STAGEIN_B4_LOG"):
         env.pop(key, None)
     overrides = {
         "CX_ROOT": str(cx),
@@ -115,6 +157,12 @@ def run(cx, bottle, target, program, hpr=False):
         "WINELOADERNOEXEC": "1",
         "CX_ALT_LOADER_SOCKET": "",
     }
+    if log:
+        try:
+            overrides["STAGEIN_B4_LOG"] = create_log(target)
+            print("Stage-in log:", overrides["STAGEIN_B4_LOG"], file=sys.stderr, flush=True)
+        except OSError:
+            print("stagein: cannot create diagnostic log. Continuing without it.", file=sys.stderr)
     if hpr:
         overrides.update(SteamAppId="1328660", SteamGameId="1328660")
     opts = " ".join(shlex.quote(k + "=" + v) for k, v in overrides.items())
@@ -123,18 +171,132 @@ def run(cx, bottle, target, program, hpr=False):
     return subprocess.run(cmd, env=env).returncode
 
 
+def backend(conf):
+    """Read the configured setting only. Auto may select a different renderer at launch."""
+    section = ""
+    value = "auto"
+    for line in conf.splitlines():
+        line = line.strip()
+        if line.startswith("["):
+            section = line.lower()
+        if section == "[environmentvariables]":
+            m = re.match(r'"CX_GRAPHICS_BACKEND"\s*=\s*"([^"]*)"', line, re.I)
+            if m:
+                value = m[1].lower() or "auto"
+    return value
+
+
+def bottle_checks(bottle, steam=False, hpr=False):
+    validate_bottle(bottle)
+    if os.environ.get("CX_BOTTLE") not in (None, "", bottle):
+        yield "FAIL", "Active CrossOver bottle differs. Run from a fresh Terminal."
+    path = bottle_directory(bottle)
+    config = path / "cxbottle.conf"
+    if not config.is_file() or not (path / "drive_c").is_dir():
+        yield "FAIL", "Bottle missing or incomplete. Check --bottle and CX_BOTTLE_PATH."
+        return
+    yield "OK", "Bottle configuration and C: drive found."
+    renderer = backend(config.read_text(errors="replace"))
+    if renderer == "auto":
+        yield "WARN", "Graphics is Auto. Confirm D3DMetal is selected at launch."
+    elif renderer != "d3dmetal":
+        yield "FAIL", "Another graphics backend is configured. Select D3DMetal in CrossOver."
+    else:
+        yield "OK", "D3DMetal configured."
+    if steam or hpr:
+        if (path / "dosdevices/z:").resolve() != Path("/"):
+            yield "FAIL", "Steam launch options require the default Z: mapping to /."
+        else:
+            yield "OK", "Steam Z: mapping."
+        if (path / "drive_c/windows/system32/cxnative.exe").is_file():
+            yield "OK", "CrossOver native helper."
+        else:
+            yield "FAIL", "Missing system32/cxnative.exe. Check the selected Steam bottle."
+    if hpr:
+        try:
+            ea_hpr(bottle)
+        except ValueError as error:
+            yield "FAIL", str(error)
+        else:
+            yield "OK", "EA handoff files found. Quit EA before testing."
+
+
+def host_checks(build):
+    if sys.platform != "darwin":
+        yield "FAIL", "Use an Apple silicon Mac running macOS 15 or later."
+        return
+    if int(os.uname().release.split(".")[0]) < 24:
+        yield "FAIL", "The adapter targets macOS 15 or later."
+    if subprocess.run(["/usr/sbin/sysctl", "-n", "hw.optional.arm64"],
+                      capture_output=True).stdout.strip() != b"1":
+        yield "FAIL", "An Apple silicon Mac is required."
+    if subprocess.run(["/usr/bin/arch", "-x86_64", "/usr/bin/true"], capture_output=True).returncode:
+        yield "FAIL", "The x86_64 runtime could not start. Check Rosetta."
+    else:
+        yield "OK", "x86_64 execution."
+    if build:
+        for tool in ("clang++", "metal"):
+            if subprocess.run(["/usr/bin/xcrun", "-sdk", "macosx", "-f", tool],
+                              capture_output=True).returncode:
+                yield "FAIL", f"Missing {tool}. Check Xcode and the Metal Toolchain."
+            else:
+                yield "OK", f"Found {tool}."
+        if not os.access("/usr/bin/codesign", os.X_OK):
+            yield "FAIL", "Missing codesign."
+
+
+def doctor(app=None, bottle=None, steam=False, hpr=False):
+    """Read-only checks, including source preflight before the private runtime exists."""
+    failed = False
+
+    def show(status, message):
+        nonlocal failed
+        print(f"[{status}] {message}")
+        if status == "FAIL":
+            failed = True
+
+    for status, message in host_checks(app is not None):
+        show(status, message)
+    try:
+        if app is None:
+            check_runtime()
+            show("OK", "Installed adapter, runtime files and links verified.")
+        else:
+            check_vendor(app.expanduser().resolve() / "Contents/SharedSupport/CrossOver")
+            show("OK", "CrossOver 26.3 and D3DMetal 4 beta 4 files verified.")
+    except (ValueError, OSError, KeyError, TypeError, AttributeError) as error:
+        show("FAIL", str(error))
+    if bottle:
+        try:
+            for status, message in bottle_checks(bottle, steam, hpr):
+                show(status, message)
+        except (ValueError, OSError, RuntimeError) as error:
+            show("FAIL", str(error))
+    elif steam or hpr or bottle == "":
+        show("FAIL", "Supply --bottle with the name of your existing bottle.")
+    return int(failed)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="action", required=True)
     commands.add_parser("check", help="verify the installation without running Wine")
+    diag = commands.add_parser("doctor", help="diagnose a build or installation without launching a game")
+    diag.add_argument("--app", type=Path, help="check this CrossOver app and build tools before installing")
+    diag.add_argument("--bottle", help="also inspect this CrossOver bottle")
+    diag.add_argument("--steam", action="store_true", help="verify the Z: mapping and native helper")
+    diag.add_argument("--ea-hpr", action="store_true", help="also check Steam and EA handoff files")
     for name in ("run", "steam-option"):
         p = commands.add_parser(name)
         p.add_argument("--bottle", required=True)
         p.add_argument("--target", required=True, help="exact Windows game basename, including .exe")
         p.add_argument("--ea-hpr", action="store_true", help="use the Hot Pursuit Remastered EA handoff")
+        p.add_argument("--no-log", action="store_true", help="skip the per-launch diagnostic file")
         if name == "run":
             p.add_argument("program", nargs=argparse.REMAINDER)
     args = parser.parse_args()
+    if args.action == "doctor":
+        return doctor(args.app, args.bottle, args.steam, args.ea_hpr)
     cx = check_runtime()
     if args.action == "check":
         print("Verified CrossOver 26.3, D3DMetal 4 beta 4 and local adapter.")
@@ -145,12 +307,12 @@ def main():
     if args.ea_hpr and args.target.lower() != "nfs11remastered.exe":
         parser.error("--ea-hpr requires NFS11Remastered.exe")
     if args.action == "steam-option":
-        print(steam_option(args.bottle, args.target, args.ea_hpr))
+        print(steam_option(args.bottle, args.target, args.ea_hpr, not args.no_log))
         return 0
     program = args.program[1:] if args.program[:1] == ["--"] else args.program
     if args.ea_hpr:
         program = ea_hpr(args.bottle)
-    return run(cx, args.bottle, args.target, program, args.ea_hpr)
+    return run(cx, args.bottle, args.target, program, args.ea_hpr, not args.no_log)
 
 
 if __name__ == "__main__":

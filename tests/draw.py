@@ -29,6 +29,15 @@ def main():
                    "--target", target, "--", program, mode]
             result = subprocess.run(cmd, cwd=tmp, capture_output=True, text=True, timeout=60)
             log = result.stdout + result.stderr
+            files = [line.partition(": ")[2] for line in log.splitlines()
+                     if line.startswith("Stage-in log: ")]
+            if len(files) != 1:
+                sys.exit(f"{case}: expected one private log")
+            recorded = Path(files[0]).read_text().splitlines()
+            expected = [f"[stagein] requested {target}"]
+            expected.extend(line for line in log.splitlines() if line.startswith("[stagein] "))
+            if recorded != expected:
+                sys.exit(f"{case}: diagnostic file differs from adapter events")
             active = "[stagein] beta 4 adapter active" in log
             calls = log.count("[stagein] supplied")
             substitution = mode != "control"
