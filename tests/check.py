@@ -18,3 +18,4 @@ call("xcrun", "clang++", "-std=c++17", "-fobjc-arc", "-framework", "Metal", "-fr
 for name in ("full", "compact", "padded"):
     call(work / "gpu", work / (name + ".metallib"), name)
 call(sys.executable, "-B", "tests/launcher.py")
+call(sys.executable, "-B", "tests/tools.py")

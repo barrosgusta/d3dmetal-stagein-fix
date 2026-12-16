@@ -28,8 +28,10 @@ jobs:
           g++ -std=c++17 -Wall -Wextra -Werror -Isrc tests/layout.cpp -o "$RUNNER_TEMP/layout"
           "$RUNNER_TEMP/layout"
 
-      - name: Test the per-game launcher
-        run: python3 -B tests/launcher.py
+      - name: Test the launcher, diagnostics and installer
+        run: |
+          python3 -B tests/launcher.py
+          python3 -B tests/tools.py
 
       - name: Install the Windows cross-compiler
         run: |
