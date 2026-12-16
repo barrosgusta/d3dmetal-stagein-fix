@@ -10,6 +10,12 @@ Replaying the captured layout and shader reflection on the unmodified beta 4 con
 
 Changing the input format to `R32_UINT` allowed the draw to complete, but that reads four bytes as one integer. We keep it as a negative control. The actual fix preserves the game's input format.
 
+## Hot Pursuit gameplay test
+
+Steam build 10351285 launched through Steam and EA with a copied profile and a fresh per-game D3DMetal cache. The shared adapter activated in the rendering process and supplied the full layout. The test passed the original crash point. Driving, vehicle and road rendering, and DualSense controls worked during a short drive.
+
+At shutdown, Steam reported exit status \`0xC0000005\` for the game. Wine recorded a fault at the same address in an earlier session with the game-specific launcher. The cause remains open. This run verifies the in-game workaround. It leaves a clean exit, extended play and other games unverified.
+
 ## Launch behavior
 
 [The launcher](../stagein.py) starts CrossOver with a private Wine loader and an adapter scoped to that launch chain. The adapter can load in several processes. It activates only when the Wine image argument matches the selected executable's basename and the converter UUID matches. Comparison is case-insensitive. A game name in a later argument does not select the process.
@@ -45,6 +51,39 @@ The supported installation places the Apple runtime under `Contents/SharedSuppor
 At launch, the tool verifies the pinned vendor files, local files and links. The adapter also checks the UUID of the loaded x86_64 converter. These checks matter because the input descriptor, serialized reflection and output object use private interfaces. Beta 4 stores a retained `dispatch_data_t` at the beginning of `IRMetalLibBinary`. The adapter checks for an empty output and verifies the assigned payload with the converter's bytecode accessors.
 
 A future build needs its descriptor layout, signature format, memory ownership and Metal linking behavior checked again. Updating the pins alone cannot establish compatibility.
+
+## Diagnostics
+
+From the source directory, run the preflight with your actual app and bottle.
+
+```sh
+/usr/bin/python3 -B stagein.py doctor --app "/Applications/CrossOver-GPTK4.app" --bottle Steam --ea-hpr
+```
+
+With `--app`, the command checks the host, x86_64 execution, build tools and pinned vendor files. Without it, run the installed copy to check the private files, runtime links and vendor hashes. The command never starts Wine or changes a bottle.
+
+| Symptom | Next step |
+| --- | --- |
+| A vendor check fails | Use the matching runtime. Read [version checks](#version-checks) before considering a new build. |
+| The bottle is missing | Check its exact name and any custom `CX_BOTTLE_PATH`. |
+| Graphics is Auto | Confirm D3DMetal is in use. An explicit alternative backend fails this check. |
+| Steam launch option fails | Use `--steam` to check the default Z: mapping and `cxnative.exe`. For Hot Pursuit use `--ea-hpr` to check EA's files too. |
+| Log ends at `requested` | Check the target basename, allow the client time to start and close any existing EA session before retrying. The selected process might also lack access to the log. |
+| Log ends at `active` | The compiler may have reused a cache or seen no matching signature. Record this result separately from a confirmed substitution. |
+
+A failed check returns exit status 1. A warning alone returns 0. A successful preflight cannot verify account access, actual shader use or gameplay.
+
+The launcher creates a private per-launch file (mode 0600) under `~/Library/Logs/D3DMetal-StageIn/`. The selected process appends the adapter events even if the client redirects stderr. Logging stops at about 64 KiB per file. Files stay local until removed. Old diagnostic files can be removed after the corresponding game exits. Add `--no-log` before `--` for direct launches or regenerate the Steam line with `--no-log`. Terminal diagnostics remain available.
+
+## Running the drawing tests
+
+Use a disposable D3DMetal bottle named `StageTest`, a working `d3dcompiler_47` and `x86_64-w64-mingw32-gcc` on your PATH. Set `OUT` to the installation directory.
+
+```sh
+/usr/bin/python3 -B tests/draw.py --launcher "$OUT/stagein.py" --bottle StageTest
+```
+
+Each case compares the private file against stderr and verifies the resulting pixels. Only the positive cases should report a substitution.
 
 ## Why the tests read pixels
 

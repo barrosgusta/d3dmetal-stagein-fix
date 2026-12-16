@@ -18,12 +18,13 @@ Run the portable checks from the repository root with Python 3 and a C++17 compi
 
 ```sh
 python3 -B tests/launcher.py
+python3 -B tests/tools.py
 work="$(mktemp -d)"
 c++ -std=c++17 -Wall -Wextra -Werror -Isrc tests/layout.cpp -o "$work/layout-test"
 "$work/layout-test"
 ```
 
-[CI](.github/workflows/ci.yml) also cross-compiles the synthetic D3D11 program. For renderer changes, run the [local GPU and Direct3D checks](README.md#validation) on a supported Mac. Report which checks you ran and which you skipped.
+[CI](.github/workflows/ci.yml) also cross-compiles the synthetic D3D11 program. For renderer changes, run the [local GPU and Direct3D checks](docs/architecture.md#running-the-drawing-tests) on a supported Mac. Report which checks you ran and which you skipped.
 
 For a new layout, include a synthetic input that exercises the fix and a similar input that must use the original compiler. Check the resulting pixels and attribute values. For a new runtime version, verify the [private interfaces](docs/architecture.md#version-checks) before changing the expected hashes.
 
